@@ -1,4 +1,19 @@
 #!/usr/bin/env python3
+"""
+三池全链期权异步录制器 (BTC / ETH / SOL / HYPE):
+- deribit       : 币本位主盘 (仅 BTC / ETH)
+- derive        : Derive v3 USDC 期权池 (BTC / ETH / SOL / HYPE)
+- coinbase_usdc : Coinbase Global Derivatives / Deribit 统一 USDC 线性期权池 (BTC / ETH / SOL / HYPE)
+
+已集成全部 P0/P1 修复与资源优化:
+- P0-2: 严格按 recv_ts (UTC) 分区落盘，杜绝跨整点漂移
+- P0-3: 统一 DATA_DIR 绝对路径解析
+- P1-1: 动态订阅失败指数退避重试 + 断线重连全量补订
+- P1-2: .parquet.tmp 原子替换 + 写盘异常 Discord 告警与内存回滚恢复
+- P1-4: InstrumentRegistry 跨交易所合约唯一性校验
+- 资源优化: L2 前 5 档去重、opt_ticker 分级去重 (含 NaN 归一化与 30s 保活心跳)、
+           远月合约 DTE 过滤 (默认 120 天)、opt_trades 600s 长周期刷盘、分片错峰建连防 429
+"""
 import asyncio
 import math
 import os
@@ -15,15 +30,38 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import websockets
 
+
+def _parse_csv_env(name: str, default: str) -> List[str]:
+    raw = os.getenv(name, default)
+    return [x.strip().upper() for x in raw.split(",") if x.strip()]
+
+
 # ==========================================
-# 1. 全局配置与统一绝对路径 (P0-3)
+# 1. 全局配置与 PyArrow Schema 定义 (P0-3)
 # ==========================================
 DATA_DIR: Path = Path(os.getenv("DATA_DIR", "/root/data")).expanduser().resolve()
 DISCORD_WEBHOOK_URL: str = os.getenv("DISCORD_WEBHOOK_URL", "")
-CURRENCIES: List[str] = ["BTC", "ETH"]
-MAX_CHANNELS_PER_SHARD: int = 150
-DISCOVERY_INTERVAL_SEC: int = 600
-MAX_RECOVERY_BUFFER_ROWS: int = 500_000  # 写盘异常回滚缓冲上限，防止极端磁盘故障撑爆内存
+
+# 关键区分: Deribit 币本位期权仅支持 BTC/ETH; SOL/HYPE 在 Deribit/Coinbase 与 Derive 均为 USDC 线性结算
+COIN_MARGINED_CURRENCIES: List[str] = _parse_csv_env("COIN_MARGINED_CURRENCIES", "BTC,ETH")
+USDC_CURRENCIES: List[str] = _parse_csv_env("USDC_CURRENCIES", "BTC,ETH,SOL,HYPE")
+
+MAX_CHANNELS_PER_SHARD: int = int(os.getenv("MAX_CHANNELS_PER_SHARD", "150"))
+SHARD_SPAWN_DELAY_SEC: float = float(os.getenv("SHARD_SPAWN_DELAY_SEC", "0.15"))
+DISCOVERY_INTERVAL_SEC: int = int(os.getenv("DISCOVERY_INTERVAL_SEC", "600"))
+MAX_RECOVERY_BUFFER_ROWS: int = int(os.getenv("MAX_RECOVERY_BUFFER_ROWS", "500000"))
+
+# 资源优化参数 (均支持通过 /etc/options-recorder.env 热调)
+MAX_EXPIRY_DTE_DAYS: int = int(os.getenv("MAX_EXPIRY_DTE_DAYS", "120"))  # <=0 表示不限制远月
+TICKER_HEARTBEAT_SEC: float = float(os.getenv("TICKER_HEARTBEAT_SEC", "30.0"))
+TICKER_MIN_INTERVAL_SEC: float = float(os.getenv("TICKER_MIN_INTERVAL_SEC", "1.0"))
+TRADES_FLUSH_INTERVAL_SEC: float = float(os.getenv("TRADES_FLUSH_INTERVAL_SEC", "600.0"))
+
+TABLE_FLUSH_INTERVALS: Dict[str, float] = {
+    "opt_orderbook_l2": 60.0,
+    "opt_ticker": 60.0,
+    "opt_trades": TRADES_FLUSH_INTERVAL_SEC,
+}
 
 SCHEMAS = {
     "opt_orderbook_l2": pa.schema([
@@ -100,6 +138,17 @@ def safe_float(val: Any) -> float:
         return math.nan
 
 
+def _norm_sig_val(val: Any, ndigits: Optional[int] = None) -> Any:
+    """将 IEEE 754 NaN / Inf 归一化为 None，避免 tuple 去重时因 NaN != NaN 失效"""
+    if val is None:
+        return None
+    if isinstance(val, float):
+        if math.isnan(val) or math.isinf(val):
+            return None
+        return round(val, ndigits) if ndigits is not None else val
+    return val
+
+
 # ==========================================
 # 2. Discord Webhook 告警模块
 # ==========================================
@@ -137,7 +186,7 @@ class DiscordAlerter:
 
 
 # ==========================================
-# 3. 异步分批 Parquet Writer (P0-2 recv_ts分区 + P1-2 原子写盘与失败恢复)
+# 3. 异步分批 Parquet Writer (P0-2 + P1-2 + L2/Ticker 去重 + 分表刷盘)
 # ==========================================
 BufferKey = Tuple[str, str, str, str, str]  # (table, exchange, underlying, dt_str, hr_str)
 
@@ -149,33 +198,80 @@ class ParquetBatchWriter:
         base_dir: Path = DATA_DIR,
         flush_rows: int = 50_000,
         flush_interval: float = 60.0,
+        table_flush_intervals: Optional[Dict[str, float]] = None,
+        ticker_heartbeat_sec: float = TICKER_HEARTBEAT_SEC,
+        ticker_min_interval_sec: float = TICKER_MIN_INTERVAL_SEC,
     ):
         self.alerter = alerter
         self.base_dir = Path(base_dir).expanduser().resolve()
         self.flush_rows = flush_rows
         self.flush_interval = flush_interval
+        self.table_flush_intervals: Dict[str, float] = (
+            dict(table_flush_intervals) if table_flush_intervals is not None else dict(TABLE_FLUSH_INTERVALS)
+        )
+        self.ticker_heartbeat_sec = ticker_heartbeat_sec
+        self.ticker_min_interval_sec = ticker_min_interval_sec
+
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=300_000)
         self.buffers: Dict[BufferKey, List[dict]] = defaultdict(list)
         self._buffer_opened_at: Dict[BufferKey, float] = {}
         self._last_l2_sig: Dict[Tuple[str, str], tuple] = {}
+        # (exchange, instrument_name) -> (bbo_sig, meta_sig, last_emit_mono)
+        self._last_ticker_state: Dict[Tuple[str, str], Tuple[tuple, tuple, float]] = {}
+        self._dedup_stats: Dict[str, int] = defaultdict(int)
+        self._last_stats_log: float = time.monotonic()
         self._part_seq: int = 0
         self._running: bool = True
 
     def total_buffered_rows(self) -> int:
         return sum(len(v) for v in self.buffers.values())
 
-    def put_nowait(self, table: str, row: dict, dedup_l2: bool = False):
+    def put_nowait(
+        self,
+        table: str,
+        row: dict,
+        dedup_l2: bool = False,
+        dedup_ticker: bool = False,
+    ):
         if dedup_l2 and table == "opt_orderbook_l2":
             sig = (
-                tuple(row["bid_prices"][:5]),
-                tuple(row["bid_sizes"][:5]),
-                tuple(row["ask_prices"][:5]),
-                tuple(row["ask_sizes"][:5]),
+                tuple(_norm_sig_val(x) for x in row["bid_prices"][:5]),
+                tuple(_norm_sig_val(x) for x in row["bid_sizes"][:5]),
+                tuple(_norm_sig_val(x) for x in row["ask_prices"][:5]),
+                tuple(_norm_sig_val(x) for x in row["ask_sizes"][:5]),
             )
             k = (row["exchange"], row["instrument_name"])
             if self._last_l2_sig.get(k) == sig:
+                self._dedup_stats["l2_dropped"] += 1
                 return
             self._last_l2_sig[k] = sig
+            self._dedup_stats["l2_kept"] += 1
+
+        elif dedup_ticker and table == "opt_ticker":
+            bbo_sig = (
+                _norm_sig_val(row["best_bid"]),
+                _norm_sig_val(row["best_ask"]),
+            )
+            meta_sig = (
+                _norm_sig_val(row["mark_iv"], 3),       # 0.1 vol 点变化触发
+                _norm_sig_val(row["open_interest"], 2),
+            )
+            now_mono = time.monotonic()
+            k = (row["exchange"], row["instrument_name"])
+            prev = self._last_ticker_state.get(k)
+            if prev is not None:
+                prev_bbo, prev_meta, last_ts = prev
+                elapsed = now_mono - last_ts
+                if bbo_sig == prev_bbo:
+                    if meta_sig == prev_meta:
+                        if elapsed < self.ticker_heartbeat_sec:
+                            self._dedup_stats["ticker_dropped"] += 1
+                            return
+                    elif elapsed < self.ticker_min_interval_sec:
+                        self._dedup_stats["ticker_dropped"] += 1
+                        return
+            self._last_ticker_state[k] = (bbo_sig, meta_sig, now_mono)
+            self._dedup_stats["ticker_kept"] += 1
 
         try:
             self.queue.put_nowait((table, row))
@@ -201,6 +297,21 @@ class ParquetBatchWriter:
         self.buffers[key].append(row)
         return key
 
+    def _maybe_log_dedup_stats(self, now_mono: float):
+        if now_mono - self._last_stats_log < 300.0:
+            return
+        self._last_stats_log = now_mono
+        tk_k, tk_d = self._dedup_stats["ticker_kept"], self._dedup_stats["ticker_dropped"]
+        l2_k, l2_d = self._dedup_stats["l2_kept"], self._dedup_stats["l2_dropped"]
+        tk_pct = (tk_d / (tk_k + tk_d) * 100.0) if (tk_k + tk_d) else 0.0
+        l2_pct = (l2_d / (l2_k + l2_d) * 100.0) if (l2_k + l2_d) else 0.0
+        print(
+            f"[DEDUP 5m] ticker: kept={tk_k:,} dropped={tk_d:,} ({tk_pct:.1f}%) | "
+            f"l2: kept={l2_k:,} dropped={l2_d:,} ({l2_pct:.1f}%)",
+            flush=True,
+        )
+        self._dedup_stats.clear()
+
     async def run(self):
         while self._running or not self.queue.empty():
             try:
@@ -211,16 +322,27 @@ class ParquetBatchWriter:
             except asyncio.TimeoutError:
                 pass
 
-            now = time.monotonic()
-            expired_keys = [
-                k for k, opened in list(self._buffer_opened_at.items())
-                if (now - opened) >= self.flush_interval and self.buffers.get(k)
-            ]
+            now_mono = time.monotonic()
+            now_utc = datetime.now(timezone.utc)
+            cur_dt_hr = (now_utc.strftime("%Y-%m-%d"), now_utc.strftime("%H"))
+
+            expired_keys = []
+            for k, opened in list(self._buffer_opened_at.items()):
+                if not self.buffers.get(k):
+                    continue
+                base_interval = self.table_flush_intervals.get(k[0], self.flush_interval)
+                # 已闭合的上一小时分区（如 opt_trades 跨整点残留）在 60s 宽限后强制刷盘
+                is_closed_hour = (k[3], k[4]) < cur_dt_hr
+                effective_interval = min(base_interval, 60.0) if is_closed_hour else base_interval
+                if (now_mono - opened) >= effective_interval:
+                    expired_keys.append(k)
+
             for k in expired_keys:
                 await self._flush_key(k)
 
+            self._maybe_log_dedup_stats(now_mono)
+
     async def flush_all(self):
-        # 先排空队列中残留消息
         while not self.queue.empty():
             table, row = self.queue.get_nowait()
             self._append_row_to_buffer(table, row)
@@ -240,7 +362,6 @@ class ParquetBatchWriter:
         try:
             await asyncio.to_thread(self._write_parquet, key, rows, seq)
         except Exception as e:
-            # P1-2: 写盘失败时告警并将批次安全回滚到内存缓冲，避免数据丢失
             self.alerter.notify(
                 "parquet_write_error",
                 f"Failed to flush {key} ({len(rows)} rows): {e}. Re-queuing batch for retry.",
@@ -257,7 +378,6 @@ class ParquetBatchWriter:
 
     def _write_parquet(self, key: BufferKey, rows: List[dict], seq: int):
         table_name, exchange, underlying, dt_str, hr_str = key
-        # P0-2: 严格使用 row["recv_ts"] 提取的 dt_str / hr_str 落盘，严禁使用 flush 墙钟时间
         out_dir = (
             self.base_dir
             / table_name
@@ -287,7 +407,7 @@ class InstrumentRegistry:
     """校验全局 instrument_name 不跨所冲突，且单所内四元组唯一"""
     def __init__(self, alerter: DiscordAlerter):
         self.alerter = alerter
-        self.global_inst_owner: Dict[str, str] = {}  # instrument_name -> exchange
+        self.global_inst_owner: Dict[str, str] = {}
         self.spec_to_inst: Dict[Tuple[str, str, datetime, float, str], str] = {}
 
     def filter_and_register(self, exchange: str, raw_meta: Dict[str, dict]) -> Dict[str, dict]:
@@ -323,21 +443,32 @@ class InstrumentRegistry:
 
 
 # ==========================================
-# 5. 三池合约元数据拉取与标准化解析
+# 5. 三池合约元数据拉取、标准化与远月过滤
 # ==========================================
-def parse_derive_option_name(inst: str, currencies: List[str]) -> Optional[dict]:
+def parse_derive_option_name(
+    inst: str,
+    currencies: List[str],
+    exact_expiry_sec: Optional[int] = None,
+) -> Optional[dict]:
+    """
+    解析 Derive v3 期权合约名，兼容 BTC/ETH/SOL/HYPE 及小数行权价 (如 'HYPE-20261225-35_5-P', 'SOL-20261225-150-C')。
+    兼容可选的第 5 段 risk universe 后缀 (如 '...-C-2')。
+    """
     parts = inst.split("-")
-    if len(parts) != 4:
+    if len(parts) < 4 or len(parts) > 5:
         return None
-    ccy, expiry_str, strike_str, opt_type = parts
+    ccy, expiry_str, strike_str, opt_type = parts[0], parts[1], parts[2], parts[3]
     if ccy not in currencies or opt_type not in ("C", "P"):
         return None
     try:
-        expiry_dt = datetime.strptime(expiry_str, "%Y%m%d").replace(
-            hour=8, minute=0, second=0, tzinfo=timezone.utc
-        )
+        if exact_expiry_sec is not None:
+            expiry_dt = datetime.fromtimestamp(int(exact_expiry_sec), tz=timezone.utc)
+        else:
+            expiry_dt = datetime.strptime(expiry_str, "%Y%m%d").replace(
+                hour=8, minute=0, second=0, tzinfo=timezone.utc
+            )
         strike = float(strike_str.replace("_", "."))
-    except ValueError:
+    except (ValueError, TypeError):
         return None
 
     return {
@@ -349,7 +480,35 @@ def parse_derive_option_name(inst: str, currencies: List[str]) -> Optional[dict]
     }
 
 
+def filter_instruments_by_dte(
+    raw_meta: Dict[str, dict],
+    max_dte_days: int = MAX_EXPIRY_DTE_DAYS,
+    now_utc: Optional[datetime] = None,
+) -> Tuple[Dict[str, dict], int]:
+    """剔除已过期及 DTE > max_dte_days 的远月低流动性合约（max_dte_days <= 0 表示不限制）"""
+    now = now_utc or datetime.now(timezone.utc)
+    kept: Dict[str, dict] = {}
+    dropped = 0
+    for inst, info in raw_meta.items():
+        dte_days = (info["expiry_ts"] - now).total_seconds() / 86400.0
+        if dte_days <= 0 or (max_dte_days > 0 and dte_days > max_dte_days):
+            dropped += 1
+            continue
+        kept[inst] = info
+    return kept, dropped
+
+
+def summarize_by_underlying(meta: Dict[str, dict]) -> str:
+    counts: Dict[str, int] = defaultdict(int)
+    for info in meta.values():
+        counts[info["underlying"]] += 1
+    if not counts:
+        return "none"
+    return ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+
+
 async def fetch_derive_instruments(currencies: List[str]) -> Dict[str, dict]:
+    """通过 WebSocket JSON-RPC 拉取 Derive v3 活跃期权列表（支持 BTC/ETH/SOL/HYPE）"""
     ws_url = "wss://api.derive.xyz/v3/ws"
     meta: Dict[str, dict] = {}
 
@@ -371,8 +530,13 @@ async def fetch_derive_instruments(currencies: List[str]) -> Dict[str, dict]:
                 raise RuntimeError(f"Derive RPC error: {msg['error']}")
 
             for item in msg.get("result", []):
-                inst = item if isinstance(item, str) else item.get("instrument_name", "")
-                parsed = parse_derive_option_name(inst, currencies)
+                if isinstance(item, str):
+                    inst = item
+                    exact_exp = None
+                else:
+                    inst = item.get("instrument_name", "")
+                    exact_exp = (item.get("option_details") or {}).get("expiry")
+                parsed = parse_derive_option_name(inst, currencies, exact_expiry_sec=exact_exp)
                 if parsed:
                     meta[inst] = parsed
             break
@@ -386,6 +550,11 @@ async def fetch_deribit_like_instruments(
     usdc_linear: bool = False,
     base_url: str = "https://www.deribit.com/api/v2",
 ) -> Dict[str, dict]:
+    """
+    通用拉取 Deribit 或 Coinbase Global Derivatives (drb.coinbase.com) 活跃期权列表：
+    - usdc_linear=False: 拉取币本位主盘期权 (仅传 BTC/ETH)
+    - usdc_linear=True : 拉取 currency=USDC 线性期权，按 base_currency 过滤 (支持 BTC/ETH/SOL/HYPE)
+    """
     meta: Dict[str, dict] = {}
     query_ccys = ["USDC"] if usdc_linear else currencies
     for ccy in query_ccys:
@@ -396,7 +565,7 @@ async def fetch_deribit_like_instruments(
             data = await resp.json(loads=orjson.loads)
             for item in data.get("result", []):
                 inst = item["instrument_name"]
-                base = item.get("base_currency") or inst.split("_")[0].split("-")[0]
+                base = (item.get("base_currency") or inst.split("_")[0].split("-")[0]).upper()
                 if base not in currencies:
                     continue
                 meta[inst] = {
@@ -449,7 +618,6 @@ class JsonRpcShard:
         await self.flush_pending_subscriptions()
 
     async def flush_pending_subscriptions(self, max_attempts: int = 3):
-        """P1-1: 对未确认成功的动态订阅执行带退避的重试，并保留至下次重连"""
         async with self._sub_lock:
             if not self.pending_channels or self._ws is None:
                 return
@@ -505,7 +673,6 @@ class JsonRpcShard:
                     disconnected_since = None
                     alerted_disconnect = False
 
-                    # 重连后全量重订所有频道
                     self.pending_channels = set(self.channels)
                     await self.flush_pending_subscriptions()
 
@@ -550,6 +717,7 @@ class JsonRpcShardManager:
         alerter: DiscordAlerter,
         handler: Callable,
         max_per_shard: int = MAX_CHANNELS_PER_SHARD,
+        spawn_delay_sec: float = SHARD_SPAWN_DELAY_SEC,
     ):
         self.exchange = exchange
         self.ws_url = ws_url
@@ -558,6 +726,7 @@ class JsonRpcShardManager:
         self.alerter = alerter
         self.handler = handler
         self.max_per_shard = max_per_shard
+        self.spawn_delay_sec = spawn_delay_sec
         self.meta: Dict[str, dict] = {}
         self.subscribed_channels: Set[str] = set()
         self.shards: List[JsonRpcShard] = []
@@ -566,7 +735,6 @@ class JsonRpcShardManager:
     async def sync_channels(self, new_meta: Dict[str, dict], channels: List[str]):
         self.meta.update(new_meta)
 
-        # 先补发此前任何分片遗留的 pending_channels
         for shard in self.shards:
             if shard.pending_channels:
                 await shard.flush_pending_subscriptions()
@@ -603,6 +771,8 @@ class JsonRpcShardManager:
             self.tasks.append(asyncio.create_task(shard.run()))
             print(f"[MANAGER] Spawned {shard_id} with {len(batch)} channels.", flush=True)
             idx += len(batch)
+            if idx < len(to_add) and self.spawn_delay_sec > 0:
+                await asyncio.sleep(self.spawn_delay_sec)
 
     async def cancel_all(self):
         for t in self.tasks:
@@ -611,7 +781,7 @@ class JsonRpcShardManager:
 
 
 # ==========================================
-# 7. 消息解析器
+# 7. 消息解析器 (启用 L2 与 Ticker 双重去重)
 # ==========================================
 def handle_deribit_like_msg(
     msg: dict, recv_ts: datetime, meta: Dict[str, dict], writer: ParquetBatchWriter, exchange: str
@@ -668,7 +838,7 @@ def handle_deribit_like_msg(
             "open_interest": safe_float(data.get("open_interest")),
             "min_price_band": math.nan,
             "max_price_band": math.nan,
-        })
+        }, dedup_ticker=True)
 
     elif channel.startswith("trades."):
         for t in data:
@@ -748,7 +918,7 @@ def handle_derive_msg(
             "open_interest": safe_float(t_data.get("open_interest")),
             "min_price_band": safe_float(t_data.get("minp")),
             "max_price_band": safe_float(t_data.get("maxp")),
-        })
+        }, dedup_ticker=True)
 
     elif channel.startswith("trades."):
         for t in data:
@@ -773,7 +943,7 @@ def handle_derive_msg(
 
 
 # ==========================================
-# 8. 合约发现主循环与入口
+# 8. 三池合约发现主循环与入口
 # ==========================================
 async def discovery_loop(
     deribit_mgr: JsonRpcShardManager,
@@ -785,46 +955,70 @@ async def discovery_loop(
 ):
     async with aiohttp.ClientSession() as session:
         while not stop_event.is_set():
-            # 1. Deribit (BTC/ETH 币本位主盘)
+            # 1. Deribit (币本位主盘: 仅 BTC / ETH)
             try:
                 raw_m = await fetch_deribit_like_instruments(
-                    session, CURRENCIES, usdc_linear=False, base_url="https://www.deribit.com/api/v2"
+                    session,
+                    COIN_MARGINED_CURRENCIES,
+                    usdc_linear=False,
+                    base_url="https://www.deribit.com/api/v2",
                 )
+                raw_m, dropped_far = filter_instruments_by_dte(raw_m)
                 deribit_meta = registry.filter_and_register("deribit", raw_m)
-                deribit_ch = [f"trades.option.{c}.100ms" for c in CURRENCIES]
+                active_ccys = sorted({m["underlying"] for m in deribit_meta.values()})
+                deribit_ch = [f"trades.option.{c}.100ms" for c in active_ccys]
                 for inst in deribit_meta:
                     deribit_ch.append(f"book.{inst}.none.10.100ms")
                     deribit_ch.append(f"ticker.{inst}.100ms")
                 await deribit_mgr.sync_channels(deribit_meta, deribit_ch)
-                print(f"[DISCOVERY] Deribit (coin-margined): {len(deribit_meta)} options", flush=True)
+                print(
+                    f"[DISCOVERY] Deribit (coin-margined): {len(deribit_meta)} options "
+                    f"[{summarize_by_underlying(deribit_meta)}] (filtered_dte={dropped_far})",
+                    flush=True,
+                )
             except Exception as e:
                 alerter.notify("deribit_discovery_error", f"Deribit discovery failed: {e}")
 
-            # 2. Derive v3 (USDC)
+            # 2. Derive v3 (USDC: BTC / ETH / SOL / HYPE)
             try:
-                raw_m = await fetch_derive_instruments(CURRENCIES)
+                raw_m = await fetch_derive_instruments(USDC_CURRENCIES)
+                raw_m, dropped_far = filter_instruments_by_dte(raw_m)
                 derive_meta = registry.filter_and_register("derive", raw_m)
-                derive_ch = [f"trades.option.{c}" for c in CURRENCIES]
+                active_ccys = sorted({m["underlying"] for m in derive_meta.values()})
+                derive_ch = [f"trades.option.{c}" for c in active_ccys]
                 for inst in derive_meta:
+                    # group=1 为 1x 最小 tick 精度 (非 $1), depth=10; 对 BTC/ETH/SOL/HYPE 均适用
                     derive_ch.append(f"orderbook.{inst}.1.10")
                     derive_ch.append(f"ticker_slim.{inst}.1000")
                 await derive_mgr.sync_channels(derive_meta, derive_ch)
-                print(f"[DISCOVERY] Derive (USDC): {len(derive_meta)} options", flush=True)
+                print(
+                    f"[DISCOVERY] Derive (USDC): {len(derive_meta)} options "
+                    f"[{summarize_by_underlying(derive_meta)}] (filtered_dte={dropped_far})",
+                    flush=True,
+                )
             except Exception as e:
                 alerter.notify("derive_discovery_error", f"Derive discovery failed: {e}")
 
-            # 3. Coinbase Global Derivatives (drb.coinbase.com USDC 线性期权池)
+            # 3. Coinbase Global Derivatives / Deribit 统一 USDC 线性期权池 (BTC / ETH / SOL / HYPE)
             try:
                 raw_m = await fetch_deribit_like_instruments(
-                    session, CURRENCIES, usdc_linear=True, base_url="https://drb.coinbase.com/api/v2"
+                    session,
+                    USDC_CURRENCIES,
+                    usdc_linear=True,
+                    base_url="https://drb.coinbase.com/api/v2",
                 )
+                raw_m, dropped_far = filter_instruments_by_dte(raw_m)
                 cb_meta = registry.filter_and_register("coinbase_usdc", raw_m)
-                cb_ch = ["trades.option.USDC.100ms"]
+                cb_ch = ["trades.option.USDC.100ms"] if cb_meta else []
                 for inst in cb_meta:
                     cb_ch.append(f"book.{inst}.none.10.100ms")
                     cb_ch.append(f"ticker.{inst}.100ms")
                 await cb_mgr.sync_channels(cb_meta, cb_ch)
-                print(f"[DISCOVERY] Coinbase-USDC (drb): {len(cb_meta)} options", flush=True)
+                print(
+                    f"[DISCOVERY] Coinbase-USDC (drb): {len(cb_meta)} options "
+                    f"[{summarize_by_underlying(cb_meta)}] (filtered_dte={dropped_far})",
+                    flush=True,
+                )
             except Exception as e:
                 alerter.notify("coinbase_discovery_error", f"Coinbase-USDC discovery failed: {e}")
 
@@ -835,10 +1029,24 @@ async def discovery_loop(
 
 
 async def main():
-    print(f"[INIT] Options Recorder starting with DATA_DIR={DATA_DIR}", flush=True)
+    print(
+        f"[INIT] Options Recorder starting | DATA_DIR={DATA_DIR} | "
+        f"COIN_CCYS={COIN_MARGINED_CURRENCIES} | USDC_CCYS={USDC_CURRENCIES} | "
+        f"MAX_DTE={MAX_EXPIRY_DTE_DAYS}d | TICKER_HB={TICKER_HEARTBEAT_SEC}s | "
+        f"TRADES_FLUSH={TRADES_FLUSH_INTERVAL_SEC}s",
+        flush=True,
+    )
     alerter = DiscordAlerter(DISCORD_WEBHOOK_URL, cooldown_sec=60.0)
     registry = InstrumentRegistry(alerter=alerter)
-    writer = ParquetBatchWriter(alerter=alerter, base_dir=DATA_DIR, flush_rows=50_000, flush_interval=60.0)
+    writer = ParquetBatchWriter(
+        alerter=alerter,
+        base_dir=DATA_DIR,
+        flush_rows=50_000,
+        flush_interval=60.0,
+        table_flush_intervals=TABLE_FLUSH_INTERVALS,
+        ticker_heartbeat_sec=TICKER_HEARTBEAT_SEC,
+        ticker_min_interval_sec=TICKER_MIN_INTERVAL_SEC,
+    )
 
     deribit_mgr = JsonRpcShardManager(
         exchange="deribit",
@@ -874,7 +1082,9 @@ async def main():
             pass
 
     writer_task = asyncio.create_task(writer.run())
-    disc_task = asyncio.create_task(discovery_loop(deribit_mgr, derive_mgr, cb_mgr, registry, alerter, stop_event))
+    disc_task = asyncio.create_task(
+        discovery_loop(deribit_mgr, derive_mgr, cb_mgr, registry, alerter, stop_event)
+    )
 
     try:
         await stop_event.wait()
