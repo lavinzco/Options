@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-低内存 DuckDB + NumPy 向量化套利扫描器 (基于 /root/data/rollup_1m):
-1. 跨所真实可执行价差扫描: derive vs coinbase_usdc (重叠到期日 12-18 / 12-25 / 01-29)
-   - 统一远期价 F 反算纯 NumPy 向量化 Black-76 Bid/Ask IV 与标准 Vega
-   - 同步核算双边 Taker 净空间、Derive Maker + Coinbase Taker 理论空间与真实 BBO 瓶颈深度
+低内存 DuckDB + NumPy 向量化套利扫描器 (基于 /root/data/rollup_1m，兼容 Python 3.14 及 BTC/ETH/SOL/HYPE):
+1. 跨所真实可执行价差扫描: derive vs coinbase_usdc
+   - 统一远期价 F 反算纯 NumPy 向量化 Black-76 Bid/Ask IV、标准 Vega 与 Delta
+   - 同步核算双边 Taker 净空间 (USD/合约 与 bps)、Derive Maker + Coinbase Taker 理论空间与真实 BBO 瓶颈深度
 2. 单所 Box Spread 无风险年化扫描: derive 与 coinbase_usdc 各自独立扫描 (适配 $3k-$5k 单所组合保证金)
    - 严格扣除 4 腿全额 Taker 手续费 (保守下界)，过滤畸形宽盘口/穿价脏数据
    - 同步计算在目标预算 (默认 $4,000) 下的可建仓数量、锁定利润与持续分钟数
@@ -16,13 +16,13 @@ import gc
 import math
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 import duckdb
 import numpy as np
 
-DEFAULT_EXPIRIES = ["2026-12-18", "2026-12-25", "2027-01-29"]
-DEFAULT_UNDERLYINGS = ["BTC", "ETH"]
+DEFAULT_EXPIRIES = ["2026-12-18", "2026-12-25", "2027-01-29", "2027-03-26"]
+DEFAULT_UNDERLYINGS = ["HYPE"]
 MIN_LOT_BY_UNDERLYING = {"BTC": 0.1, "ETH": 1.0, "SOL": 1.0, "HYPE": 1.0}
 
 
@@ -126,6 +126,15 @@ def black76_vega_delta_vec(
 def opt_fee_vec(index_px: np.ndarray, opt_px: np.ndarray, rate: float, cap_pct: float = 0.125) -> np.ndarray:
     """标准期权手续费模型: min(rate * Index, cap_pct * OptionPrice)"""
     return np.minimum(rate * index_px, cap_pct * np.maximum(opt_px, 0.0))
+
+
+def _px_decimals(ref_price: float) -> int:
+    """按标的价格自适应保留小数位（BTC/ETH 保留 2 位，SOL/HYPE 保留 4 位）"""
+    return 4 if ref_price < 500.0 else 2
+
+
+def _fmt_strike(v: float) -> str:
+    return str(int(v)) if float(v).is_integer() else f"{v:g}"
 
 
 # ==========================================
@@ -243,6 +252,7 @@ def compute_cross_venue_metrics(
     starts = np.concatenate(([0], boundaries))
     ends = np.concatenate((boundaries, [len(order)]))
 
+    nd = _px_decimals(float(np.median(idx)))
     rows: List[Dict[str, Any]] = []
     for st, ed in zip(starts, ends):
         cnt = int(ed - st)
@@ -252,6 +262,7 @@ def compute_cross_venue_metrics(
         b_tt, s_tt = buy_d_tt_net[sl], sell_d_tt_net[sl]
         b_mt, s_mt = buy_d_mt_net[sl], sell_d_mt_net[sl]
         b_sz, s_sz = buy_d_exec_sz[sl], sell_d_exec_sz[sl]
+        sl_idx = idx[sl]
 
         best_dir = "BUY_D" if float(np.median(b_tt)) >= float(np.median(s_tt)) else "SELL_D"
         dom_tt = b_tt if best_dir == "BUY_D" else s_tt
@@ -261,24 +272,26 @@ def compute_cross_venue_metrics(
 
         pos_mask = dom_tt > 0.0
         bbo_pnl = np.where(pos_mask, dom_tt * dom_sz, 0.0)
+        tt_bps = (dom_tt / np.maximum(sl_idx, 1e-6)) * 10_000.0
 
         rows.append({
             "underlying": underlying,
             "expiry": expiry_day,
             "type": "C" if bool(k_c[st]) else "P",
-            "strike": float(k_s[st]),
+            "strike": _fmt_strike(float(k_s[st])),
             "samples": cnt,
             "avg_delta": round(float(np.mean(delta[sl])), 2),
-            "vega_1v": round(float(np.median(vega_1vol[sl])), 2),
+            "vega_1v": round(float(np.median(vega_1vol[sl])), nd),
             "d_spd_v": round(float(np.median(d_spd_vol[sl])), 2),
             "c_spd_v": round(float(np.median(c_spd_vol[sl])), 2),
             "dir": best_dir,
             "tt_vol_p50": round(float(np.median(dom_vol)), 2),
-            "tt_net_p50": round(float(np.median(dom_tt)), 2),
-            "tt_net_p95": round(float(np.percentile(dom_tt, 95)), 2),
+            "tt_net_p50": round(float(np.median(dom_tt)), nd),
+            "tt_net_p95": round(float(np.percentile(dom_tt, 95)), nd),
+            "tt_bps_p95": round(float(np.percentile(tt_bps, 95)), 1),
             "pos_tt_pct": round(float(np.mean(pos_mask) * 100.0), 1),
-            "mt_net_p50": round(float(np.median(dom_mt)), 2),
-            "mt_net_p95": round(float(np.percentile(dom_mt, 95)), 2),
+            "mt_net_p50": round(float(np.median(dom_mt)), nd),
+            "mt_net_p95": round(float(np.percentile(dom_mt, 95)), nd),
             "exec_sz_p50": round(float(np.median(dom_sz)), 2),
             "bbo_pnl_p95": round(float(np.percentile(bbo_pnl, 95)), 2),
         })
@@ -296,15 +309,16 @@ def scan_cross_venue(
     all_rows: List[Dict[str, Any]] = []
     taker_rate = args.taker_fee_bps / 10_000.0
     maker_rate = args.maker_fee_bps / 10_000.0
+    since_clause = f"AND ts_1m >= TIMESTAMPTZ '{args.since}'" if args.since else ""
 
     for und in underlyings:
         for exp in expiries:
-            exp_ts = f"{exp} 08:00:00+00"
             query = f"""
             WITH base AS (
                 SELECT
                     ts_1m,
                     exchange,
+                    expiry_ts,
                     strike,
                     option_type,
                     best_bid,
@@ -315,18 +329,20 @@ def scan_cross_venue(
                     index_price
                 FROM read_parquet({files})
                 WHERE underlying = '{und}'
-                  AND expiry_ts = TIMESTAMPTZ '{exp_ts}'
+                  AND expiry_ts >= TIMESTAMPTZ '{exp} 00:00:00+00'
+                  AND expiry_ts <  TIMESTAMPTZ '{exp} 00:00:00+00' + INTERVAL '1 day'
                   AND exchange IN ('derive', 'coinbase_usdc')
                   AND quote_ccy = 'USDC'
                   AND best_bid > 0 AND best_ask > best_bid
                   AND l2_bid1_sz > 0 AND l2_ask1_sz > 0
+                  {since_clause}
             )
             SELECT
                 d.strike,
                 d.option_type,
                 COALESCE(c.underlying_price, d.underlying_price) AS F,
                 COALESCE(c.index_price, d.index_price, c.underlying_price, d.underlying_price) AS idx,
-                EXTRACT(EPOCH FROM (TIMESTAMPTZ '{exp_ts}' - d.ts_1m)) / (365.0 * 86400.0) AS T,
+                EXTRACT(EPOCH FROM (d.expiry_ts - d.ts_1m)) / (365.0 * 86400.0) AS T,
                 d.best_bid AS d_bid,
                 d.best_ask AS d_ask,
                 d.l2_bid1_sz AS d_bid_sz,
@@ -338,12 +354,13 @@ def scan_cross_venue(
             FROM base d
             JOIN base c
               ON d.ts_1m = c.ts_1m
+             AND d.expiry_ts = c.expiry_ts
              AND d.strike = c.strike
              AND d.option_type = c.option_type
             WHERE d.exchange = 'derive'
               AND c.exchange = 'coinbase_usdc'
               AND COALESCE(c.underlying_price, d.underlying_price) > 0
-              AND EXTRACT(EPOCH FROM (TIMESTAMPTZ '{exp_ts}' - d.ts_1m)) > 3600;
+              AND EXTRACT(EPOCH FROM (d.expiry_ts - d.ts_1m)) > 3600;
             """
             arrs = con.execute(query).fetchnumpy()
             slice_rows = compute_cross_venue_metrics(
@@ -418,6 +435,7 @@ def compute_box_metrics(
     ends = np.concatenate((boundaries, [len(order)]))
 
     min_lot = MIN_LOT_BY_UNDERLYING.get(underlying, 0.1)
+    nd = _px_decimals(float(np.median(s_k2)))
     rows: List[Dict[str, Any]] = []
     for st, ed in zip(starts, ends):
         sl = order[st:ed]
@@ -441,12 +459,12 @@ def compute_box_metrics(
             "underlying": underlying,
             "expiry": expiry_day,
             "dte": round(dte_p50, 1),
-            "k1": float(s_k1[st]),
-            "k2": float(s_k2[st]),
-            "width": round(w_val, 2),
+            "k1": _fmt_strike(float(s_k1[st])),
+            "k2": _fmt_strike(float(s_k2[st])),
+            "width": round(w_val, nd),
             "hit_mins": hit_mins,
-            "cost_net_p50": round(cost_p50, 2),
-            "pnl_1u_p50": round(pnl_p50, 2),
+            "cost_net_p50": round(cost_p50, nd),
+            "pnl_1u_p50": round(pnl_p50, nd),
             "apy_p50": round(apy_p50, 2),
             "apy_p95": round(apy_p95, 2),
             "exec_sz_p50": round(sz_p50, 2),
@@ -468,15 +486,16 @@ def scan_box_spreads(
     total_outliers = 0
     r = args.taker_fee_bps / 10_000.0
     cap = args.fee_cap
+    since_clause = f"AND ts_1m >= TIMESTAMPTZ '{args.since}'" if args.since else ""
 
     for exch in ("derive", "coinbase_usdc"):
         for und in underlyings:
             for exp in expiries:
-                exp_ts = f"{exp} 08:00:00+00"
                 base_cte = f"""
                 WITH legs AS (
                     SELECT
                         ts_1m,
+                        expiry_ts,
                         strike,
                         option_type,
                         best_bid,
@@ -487,17 +506,20 @@ def scan_box_spreads(
                     FROM read_parquet({files})
                     WHERE exchange = '{exch}'
                       AND underlying = '{und}'
-                      AND expiry_ts = TIMESTAMPTZ '{exp_ts}'
+                      AND expiry_ts >= TIMESTAMPTZ '{exp} 00:00:00+00'
+                      AND expiry_ts <  TIMESTAMPTZ '{exp} 00:00:00+00' + INTERVAL '1 day'
                       AND quote_ccy = 'USDC'
                       AND best_bid > 0 AND best_ask > best_bid
                       AND l2_bid1_sz > 0 AND l2_ask1_sz > 0
                       AND (best_ask - best_bid) / best_ask <= {args.max_leg_spread_pct}
                       AND COALESCE(index_price, underlying_price) > 0
-                      AND EXTRACT(EPOCH FROM (TIMESTAMPTZ '{exp_ts}' - ts_1m)) > 21600
+                      AND EXTRACT(EPOCH FROM (expiry_ts - ts_1m)) > 21600
+                      {since_clause}
                 ),
                 cp AS (
                     SELECT
                         c.ts_1m,
+                        c.expiry_ts,
                         c.strike,
                         COALESCE(c.idx, p.idx) AS idx,
                         c.best_bid AS c_bid, c.best_ask AS c_ask,
@@ -506,7 +528,7 @@ def scan_box_spreads(
                         p.l2_bid1_sz AS p_bid_sz, p.l2_ask1_sz AS p_ask_sz
                     FROM legs c
                     JOIN legs p
-                      ON c.ts_1m = p.ts_1m AND c.strike = p.strike
+                      ON c.ts_1m = p.ts_1m AND c.expiry_ts = p.expiry_ts AND c.strike = p.strike
                     WHERE c.option_type = 'C' AND p.option_type = 'P'
                 )
                 """
@@ -516,7 +538,7 @@ def scan_box_spreads(
                 SELECT
                     a.strike AS k1,
                     b.strike AS k2,
-                    EXTRACT(EPOCH FROM (TIMESTAMPTZ '{exp_ts}' - a.ts_1m)) / 86400.0 AS dte_days,
+                    EXTRACT(EPOCH FROM (a.expiry_ts - a.ts_1m)) / 86400.0 AS dte_days,
                     (a.c_ask - b.c_bid + b.p_ask - a.p_bid)
                       + LEAST({r} * a.idx, {cap} * a.c_ask)
                       + LEAST({r} * b.idx, {cap} * b.c_bid)
@@ -525,7 +547,7 @@ def scan_box_spreads(
                     LEAST(a.c_ask_sz, b.c_bid_sz, b.p_ask_sz, a.p_bid_sz) AS exec_sz
                 FROM cp a
                 JOIN cp b
-                  ON a.ts_1m = b.ts_1m AND a.strike < b.strike
+                  ON a.ts_1m = b.ts_1m AND a.expiry_ts = b.expiry_ts AND a.strike < b.strike
                 WHERE (b.strike - a.strike) > (
                     (a.c_ask - b.c_bid + b.p_ask - a.p_bid)
                       + LEAST({r} * a.idx, {cap} * a.c_ask)
@@ -548,7 +570,7 @@ def scan_box_spreads(
                 SELECT
                     a.strike AS k1,
                     b.strike AS k2,
-                    EXTRACT(EPOCH FROM (TIMESTAMPTZ '{exp_ts}' - a.ts_1m)) / 86400.0 AS dte_days,
+                    EXTRACT(EPOCH FROM (a.expiry_ts - a.ts_1m)) / 86400.0 AS dte_days,
                     (a.c_bid - b.c_ask + b.p_bid - a.p_ask)
                       - LEAST({r} * a.idx, {cap} * a.c_bid)
                       - LEAST({r} * b.idx, {cap} * b.c_ask)
@@ -557,7 +579,7 @@ def scan_box_spreads(
                     LEAST(a.c_bid_sz, b.c_ask_sz, b.p_bid_sz, a.p_ask_sz) AS exec_sz
                 FROM cp a
                 JOIN cp b
-                  ON a.ts_1m = b.ts_1m AND a.strike < b.strike
+                  ON a.ts_1m = b.ts_1m AND a.expiry_ts = b.expiry_ts AND a.strike < b.strike
                 WHERE (
                     (a.c_bid - b.c_ask + b.p_bid - a.p_ask)
                       - LEAST({r} * a.idx, {cap} * a.c_bid)
@@ -610,19 +632,22 @@ def save_csv(path: Path, rows: List[Dict[str, Any]]):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Low-memory DuckDB + NumPy Scanner: derive vs coinbase_usdc & Box Spread")
+    p = argparse.ArgumentParser(
+        description="Low-memory DuckDB + NumPy Scanner: derive vs coinbase_usdc & Box Spread"
+    )
     p.add_argument("--rollup-dir", type=Path, default=Path("/root/data/rollup_1m"))
-    p.add_argument("--dt-glob", default="*", help="日期分区通配符，例如 2026-12-10 或 *")
+    p.add_argument("--dt-glob", default="*", help="日期分区通配符，例如 2026-12-11 或 *")
+    p.add_argument("--since", default=None, help="可选起始 UTC 时间，例如 '2026-12-11 04:00:00+00'")
     p.add_argument("--underlyings", nargs="+", default=DEFAULT_UNDERLYINGS)
     p.add_argument("--expiries", nargs="+", default=DEFAULT_EXPIRIES, help="到期日列表 YYYY-MM-DD")
     p.add_argument("--delta-min", type=float, default=0.12, help="跨所扫描最小 |Delta|")
     p.add_argument("--delta-max", type=float, default=0.55, help="跨所扫描最大 |Delta|")
     p.add_argument("--min-samples", type=int, default=30, help="跨所单合约最少有效分钟样本数")
-    p.add_argument("--taker-fee-bps", type=float, default=3.0, help="Taker 标的指数费率 (bps, 默认 3.0 = 0.03%)")
-    p.add_argument("--maker-fee-bps", type=float, default=1.0, help="Derive Maker 费率 (bps, 默认 1.0 = 0.01%)")
-    p.add_argument("--fee-cap", type=float, default=0.125, help="单腿权利金手续费封顶比例 (默认 12.5%)")
-    p.add_argument("--min-box-apy", type=float, default=10.0, help="Box Spread 最小展示年化 (%)")
-    p.add_argument("--max-box-apy", type=float, default=500.0, help="Box Spread 最大合法年化 (%, 过滤异常脏数据)")
+    p.add_argument("--taker-fee-bps", type=float, default=3.0, help="Taker 标的指数费率 (bps, 默认 3.0 = 0.03%%)")
+    p.add_argument("--maker-fee-bps", type=float, default=1.0, help="Derive Maker 费率 (bps, 默认 1.0 = 0.01%%)")
+    p.add_argument("--fee-cap", type=float, default=0.125, help="单腿权利金手续费封顶比例 (默认 12.5%%)")
+    p.add_argument("--min-box-apy", type=float, default=10.0, help="Box Spread 最小展示年化 (%%)")
+    p.add_argument("--max-box-apy", type=float, default=500.0, help="Box Spread 最大合法年化 (%%, 过滤异常脏数据)")
     p.add_argument("--max-leg-spread-pct", type=float, default=0.45, help="Box 单腿最大盘口价差比 (ask-bid)/ask")
     p.add_argument("--budget-usd", type=float, default=4000.0, help="小资金规模测算基准 (USD)")
     p.add_argument("--mem-limit", default="1GB")
@@ -639,25 +664,26 @@ def main():
 
     print(
         f"[INIT] files={len(files)} | underlyings={args.underlyings} | expiries={args.expiries} | "
-        f"taker={args.taker_fee_bps}bps | maker={args.maker_fee_bps}bps | budget=${args.budget_usd:,.0f}",
+        f"since={args.since or 'ALL'} | taker={args.taker_fee_bps}bps | maker={args.maker_fee_bps}bps | "
+        f"budget=${args.budget_usd:,.0f}",
         flush=True,
     )
     con = init_duckdb(args.mem_limit, args.threads, args.temp_dir)
 
     # 1. 跨所真实可执行价差扫描
     cross_rows = scan_cross_venue(con, files, [u.upper() for u in args.underlyings], args.expiries, args)
-    cross_rows.sort(key=lambda r: (r["tt_net_p95"], r["mt_net_p50"]), reverse=True)
+    cross_rows.sort(key=lambda r: (r["pos_tt_pct"], r["tt_bps_p95"], r["mt_net_p50"]), reverse=True)
 
     cross_cols = [
         ("underlying", "UND", 4), ("expiry", "EXPIRY", 10), ("type", "T", 1),
         ("strike", "STRIKE", 8), ("samples", "MINS", 5), ("avg_delta", "DELTA", 6),
         ("d_spd_v", "D_SPD", 6), ("c_spd_v", "C_SPD", 6), ("dir", "DIR", 6),
-        ("tt_vol_p50", "TT_V50", 6), ("tt_net_p50", "TT_P50$", 8), ("tt_net_p95", "TT_P95$", 8),
-        ("pos_tt_pct", "POS%", 5), ("mt_net_p50", "MT_P50$", 8), ("exec_sz_p50", "SZ50", 6),
-        ("bbo_pnl_p95", "BBO95$", 7),
+        ("tt_vol_p50", "TT_V50", 6), ("tt_net_p50", "TT_P50$", 9), ("tt_net_p95", "TT_P95$", 9),
+        ("tt_bps_p95", "TT95bp", 7), ("pos_tt_pct", "POS%", 5), ("mt_net_p50", "MT_P50$", 9),
+        ("exec_sz_p50", "SZ50", 7), ("bbo_pnl_p95", "BBO95$", 7),
     ]
     print_table(
-        "1. Cross-Venue Executable Spread: derive vs coinbase_usdc (Sorted by Taker P95$)",
+        "1. Cross-Venue Executable Spread: derive vs coinbase_usdc (Sorted by POS% & Taker P95 bps)",
         cross_rows,
         cross_cols,
         limit=30,
@@ -677,10 +703,10 @@ def main():
 
     box_cols = [
         ("exchange", "EXCH", 13), ("mode", "MODE", 9), ("underlying", "UND", 4),
-        ("expiry", "EXPIRY", 10), ("dte", "DTE", 5), ("k1", "K1", 7), ("k2", "K2", 7),
-        ("width", "WIDTH", 7), ("hit_mins", "HITS", 5), ("cost_net_p50", "NET_C$", 8),
-        ("pnl_1u_p50", "PNL1U$", 7), ("apy_p50", "APY50%", 7), ("apy_p95", "APY95%", 7),
-        ("exec_sz_p50", "SZ50", 6), ("budget_qty", "QTY4K", 6), ("budget_pnl", "PNL4K$", 7),
+        ("expiry", "EXPIRY", 10), ("dte", "DTE", 5), ("k1", "K1", 8), ("k2", "K2", 8),
+        ("width", "WIDTH", 8), ("hit_mins", "HITS", 5), ("cost_net_p50", "NET_C$", 9),
+        ("pnl_1u_p50", "PNL1U$", 8), ("apy_p50", "APY50%", 7), ("apy_p95", "APY95%", 7),
+        ("exec_sz_p50", "SZ50", 7), ("budget_qty", "QTY4K", 7), ("budget_pnl", "PNL4K$", 7),
     ]
     print_table(
         f"2. Single-Venue Box Spread Risk-Free Yield (4-Leg Taker Fee Deducted; filtered {box_outliers} >{args.max_box_apy}% outliers)",
